@@ -435,7 +435,7 @@ const Store = {
   },
   async open(id){
     IMM=id; try{ if(id) localStorage.setItem('syndic-imm',id) }catch(e){}
-    COLS.forEach(c=>S[c]=[]); S.config={}; S.loaded={};
+    COLS.forEach(c=>S[c]=[]); S.config={}; S.abo={}; S.loaded={};
     const imm=A.imms.find(i=>i.id===id);
     if(!imm){ IMM=null; A.role=null; A.code=null; S.canWrite=false; S.mode=A.keys.some(k=>k.role==='admin')?'none':'code'; schedule(); return; }
     A.role=imm.role; A.code=imm.code; S.canWrite = imm.role==='admin'||imm.role==='gestion';
@@ -451,7 +451,7 @@ const Store = {
       return this.open((A.imms[0]||{}).id||null);
     }
     A.role=r.role; S.canWrite=r.role==='admin'||r.role==='gestion';
-    const im=r.immeuble||{}; S.config={...(im.data||{}), nom:im.nom||''}; S.hasLecture=!!im.lecture;
+    const im=r.immeuble||{}; S.config={...(im.data||{}), nom:im.nom||''}; S.hasLecture=!!im.lecture; S.abo=r.abonnement||{};
     const it=A.imms.find(i=>i.id===IMM); if(it) it.nom=im.nom||'';
     COLS.forEach(c=>S[c]=[]);
     (r.docs||[]).forEach(d=>{ if(S[d.col]) S[d.col].push({id:d.id,...d.data}); });
@@ -464,11 +464,12 @@ const Store = {
   async createImmeuble(nom,gestion,lecture){
     const adm=A.keys.find(k=>k.role==='admin'); if(!adm) throw denied();
     const id=await rpc('syndic_imm_creer',{p_admin:adm.code,p_nom:nom,p_gestion:gestion,p_lecture:lecture||''});
-    if(!id){ const e=new Error('Ce code de gestion ou de lecture est déjà utilisé, ou trop court (6 caractères minimum).'); throw e; }
+    if(!id){ const e=new Error('Ce code de gestion ou de lecture est déjà utilisé, ou trop court (8 caractères minimum).'); throw e; }
     adm.imms.push({id,nom}); mergeKeys(); await this.open(id); return id;
   }
 };
 async function guard(fn,okMsg){
+  if(!S.canWrite&&S.abo&&S.abo.expire){ toast("Abonnement terminé : consultation et exports seulement."); return false; }
   if(!S.canWrite){ toast("Votre code donne un accès en lecture seule à cet immeuble."); return false; }
   try{ await fn(); if(okMsg) toast(okMsg); return true; }
   catch(e){
@@ -586,13 +587,29 @@ function yearSel(){ return `<div class="year-sel" role="group" aria-label="Exerc
 function wbtn(act,label,extra='',cls='btn'){ return `<button type="button" class="${cls}" data-act="${act}" ${extra} ${S.canWrite?'':'disabled'}>${label}</button>`; }
 function exBadge(o){ return o&&o.exemple?' <span class="ex-badge">exemple</span>':''; }
 function banner(){
-  let h='';
-  if(A.role==='lecture') h+=`<div class="banner"><span>Votre code donne un accès en <strong>lecture seule</strong> à cet immeuble. Les états imprimables et les exports restent disponibles.</span></div>`;
+  let h=''; const abo=S.abo||{}, reste=aboReste();
+  if(abo.expire) h+=`<div class="banner"><span><strong>Abonnement terminé le ${fdate(abo.fin)}.</strong> ${A.role==='admin'?'Les codes de cet immeuble donnent un accès en consultation seulement.':'Vos données restent consultables, imprimables et exportables. Pour reprendre la saisie, renouvelez au 06 69 27 77 66.'}</span></div>`;
+  else if(A.role!=='lecture'&&reste!==null&&reste<=15) h+=`<div class="banner"><span>L'abonnement se termine le <strong>${fdate(abo.fin)}</strong>.${A.role==='admin'?'':' Pour renouveler : 06 69 27 77 66.'}</span></div>`;
+  if(A.role==='lecture'&&!abo.expire) h+=`<div class="banner"><span>Votre code donne un accès en <strong>lecture seule</strong> à cet immeuble. Les états imprimables et les exports restent disponibles.</span></div>`;
   if([...S.etages,...S.apparts,...S.paiements,...S.depenses].some(x=>x.exemple)) h+=`<div class="banner"><span>Cet immeuble contient des <strong>données d'exemple</strong> pour vous montrer le fonctionnement. Supprimez-les quand vous saisissez vos vraies données.</span>${wbtn('clear-examples','Supprimer les exemples','','btn sm')}</div>`;
   return h;
 }
 
 
+function aboReste(){ const f=(S.abo||{}).fin; if(!f) return null; const [y,m,j]=f.split('-').map(Number); const n=new Date(); return Math.round((Date.UTC(y,m-1,j)-Date.UTC(n.getFullYear(),n.getMonth(),n.getDate()))/864e5); }
+// Prolonge depuis la fin actuelle, ou depuis aujourd'hui si l'abonnement est terminé ou absent
+function aboPlus(mois){ const f=(S.abo||{}).fin, r=aboReste(); const n=new Date(); let [y,m,j]=f&&r>=0?f.split('-').map(Number):[n.getFullYear(),n.getMonth()+1,n.getDate()];
+  m+=mois; y+=Math.floor((m-1)/12); m=(m-1)%12+1; j=Math.min(j,new Date(Date.UTC(y,m,0)).getUTCDate()); return y+'-'+String(m).padStart(2,'0')+'-'+String(j).padStart(2,'0'); }
+async function setAbo(fin){ const adm=A.keys.find(k=>k.role==='admin'); if(!adm) return;
+  try{ const r=await rpc('syndic_abonnement_modifier',{p_admin:adm.code,p_imm:IMM,p_fin:fin||null}); if(!r) throw denied(); await Store.reload(); toast(fin?'Abonnement valable jusqu\'au '+fdate(fin):'Abonnement sans limite de durée'); }
+  catch(err){ toast('Abonnement non enregistré : '+(err.message||'erreur')); } }
+function sectionAbo(){ const a=S.abo||{};
+  return `<section class="panel"><div class="panel-h"><h2>Abonnement de cet immeuble</h2></div><div class="panel-b stack">
+    <dl class="dl"><dt>État</dt><dd>${!a.fin?'Sans limite de durée':a.expire?'Terminé le '+fdate(a.fin):'Actif jusqu\'au '+fdate(a.fin)+' inclus'}</dd></dl>
+    <p class="muted" style="margin:0;max-width:72ch">Après la date de fin, le code de gestion permet encore de consulter, d'imprimer et d'exporter, mais plus de saisir. Rien n'est effacé.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" data-act="abo-plus" data-m="1">Prolonger d'un mois</button><button type="button" class="btn" data-act="abo-plus" data-m="12">Prolonger d'un an</button>${a.fin?'<button type="button" class="btn ghost" data-act="abo-libre">Sans limite</button>':''}</div>
+    <form id="f-abo" class="filters"><label for="abo-fin">Ou choisir la date de fin</label><input class="input" id="abo-fin" name="fin" type="date" required value="${esc(a.fin||'')}" style="width:auto"><button class="btn primary">Enregistrer la date</button></form>
+  </div></section>`; }
 function immBar(){
   const isAdmin=A.keys.some(k=>k.role==='admin');
   const opts=A.imms.map(i=>`<option value="${i.id}" ${i.id===IMM?'selected':''}>${esc(i.nom||'Immeuble sans nom')}${i.role==='lecture'?' (lecture)':''}</option>`).join('');
@@ -603,8 +620,8 @@ function immBar(){
 }
 function codeFields(prefix){
   return `<div class="form-grid">
-    <div class="field"><label for="${prefix}-g">Code de gestion (saisie)</label><input class="input mono" id="${prefix}-g" name="gestion" minlength="6" autocomplete="off" spellcheck="false" placeholder="6 caractères minimum" required></div>
-    <div class="field"><label for="${prefix}-l">Code de lecture seule (facultatif)</label><input class="input mono" id="${prefix}-l" name="lecture" minlength="6" autocomplete="off" spellcheck="false" placeholder="Pour le conseil syndical, les copropriétaires"></div>
+    <div class="field"><label for="${prefix}-g">Code de gestion (saisie)</label><input class="input mono" id="${prefix}-g" name="gestion" minlength="8" autocomplete="off" spellcheck="false" placeholder="8 caractères minimum" required></div>
+    <div class="field"><label for="${prefix}-l">Code de lecture seule (facultatif)</label><input class="input mono" id="${prefix}-l" name="lecture" minlength="8" autocomplete="off" spellcheck="false" placeholder="Pour le conseil syndical, les copropriétaires"></div>
   </div><button type="button" class="btn sm" data-act="gen-codes" data-p="${prefix}">Proposer des codes</button>`;
 }
 function genCode(){ const a='ABCDEFGHJKMNPQRSTUVWXYZ23456789'; const r=crypto.getRandomValues(new Uint32Array(8)); const s=[...r].map(x=>a[x%a.length]).join(''); return s.slice(0,4)+'-'+s.slice(4); }
@@ -622,14 +639,15 @@ function formNewImm(){
 }
 function sectionAcces(){
   const isAdmin=A.role==='admin';
+  if(A.role==='lecture'&&(S.abo||{}).expire) return '';
   if(A.role==='lecture') return `<section class="panel"><div class="panel-h"><h2>Votre accès</h2></div><div class="panel-b">Votre code donne un accès en <strong>lecture seule</strong> à cet immeuble. Pour saisir des paiements, demandez le code de gestion au syndic.</div></section>`;
-  return `<section class="panel"><div class="panel-h"><h2>Codes d'accès de cet immeuble</h2></div><div class="panel-b stack">
+  return `${isAdmin?sectionAbo():''}<section class="panel"><div class="panel-h"><h2>Codes d'accès de cet immeuble</h2></div><div class="panel-b stack">
     <p style="margin:0;max-width:72ch">Remettez le <strong>code de gestion</strong> aux personnes qui saisissent les opérations, et le <strong>code de lecture seule</strong> à celles qui consultent. Les codes sont enregistrés chiffrés : on ne peut pas les réafficher, seulement les remplacer. Un code remplacé cesse de fonctionner sur tous les appareils.</p>
     <dl class="dl"><dt>Code de gestion</dt><dd>Actif</dd><dt>Code de lecture seule</dt><dd>${S.hasLecture?'Actif':'Aucun'}</dd></dl>
     <div class="copybox"><code id="site-url">${esc(siteUrl())}</code><button class="btn sm" data-act="copy-url">Copier le lien du site</button></div>
     <form id="f-codes" class="stack"><div class="form-grid">
-      <div class="field"><label for="co-g">Nouveau code de gestion</label><input class="input mono" id="co-g" name="gestion" minlength="6" autocomplete="off" spellcheck="false" placeholder="Laisser vide pour ne pas changer"></div>
-      <div class="field"><label for="co-l">Nouveau code de lecture seule</label><input class="input mono" id="co-l" name="lecture" minlength="6" autocomplete="off" spellcheck="false" placeholder="Laisser vide pour ne pas changer"></div>
+      <div class="field"><label for="co-g">Nouveau code de gestion</label><input class="input mono" id="co-g" name="gestion" minlength="8" autocomplete="off" spellcheck="false" placeholder="Laisser vide pour ne pas changer"></div>
+      <div class="field"><label for="co-l">Nouveau code de lecture seule</label><input class="input mono" id="co-l" name="lecture" minlength="8" autocomplete="off" spellcheck="false" placeholder="Laisser vide pour ne pas changer"></div>
     </div><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button type="button" class="btn sm" data-act="gen-codes" data-p="co">Proposer des codes</button><button class="btn primary">Enregistrer les codes</button>${S.hasLecture?'<button type="button" class="btn danger" data-act="del-lecture">Désactiver le code de lecture</button>':''}</div></form>
   </div></section>
   ${isAdmin?`<section class="panel"><div class="panel-h"><h2>Code administrateur</h2></div><div class="panel-b stack"><p style="margin:0">Le code administrateur ouvre tous les immeubles et permet d'en créer. Gardez-le pour vous.</p>
@@ -1234,6 +1252,8 @@ document.addEventListener('click',async e=>{
     case 'copy-url': { const u=siteUrl(); try{ await navigator.clipboard.writeText(u); toast('Lien copié'); }catch(x){ const r=document.createRange(); r.selectNodeContents(document.getElementById('site-url')); const sl=getSelection(); sl.removeAllRanges(); sl.addRange(r); toast('Lien sélectionné : copiez-le avec Ctrl+C'); } break; }
     case 'del-lecture': confirmBox('Désactiver le code de lecture','Les personnes qui utilisent le code de lecture seule n’auront plus accès à cet immeuble.',async()=>{ try{ const r=await rpc('syndic_codes_modifier',{p_code:A.code,p_imm:IMM,p_gestion:'',p_lecture:''}); if(!r) throw denied(); toast('Code de lecture désactivé'); await Store.reload(); }catch(err){ toast('Échec : '+(err.message||'erreur')); } },'Désactiver'); break;
     case 'del-imm': { const nom=S.config.nom||'cet immeuble'; confirmBox('Supprimer l’immeuble',`Supprimer définitivement <strong>${esc(nom)}</strong> avec ses ${S.apparts.length} lots, ${S.paiements.length} paiements et ${S.depenses.length} dépenses ? Cette action est irréversible.`,async()=>{ try{ const adm=A.keys.find(k=>k.role==='admin'); const r=await rpc('syndic_imm_supprimer',{p_admin:adm.code,p_imm:IMM}); if(!r) throw denied(); A.keys.forEach(k=>k.imms=k.imms.filter(i=>i.id!==IMM)); mergeKeys(); try{localStorage.removeItem('syndic-imm')}catch(x){} S.view='tableau'; await Store.open((A.imms[0]||{}).id||null); toast('Immeuble supprimé'); }catch(err){ toast('Suppression impossible : '+(err.message||'erreur')); } },'Supprimer définitivement'); break; }
+    case 'abo-plus': b.disabled=true; await setAbo(aboPlus(+b.dataset.m)); b.disabled=false; break;
+    case 'abo-libre': confirmBox('Abonnement sans limite','Cet immeuble restera ouvert à la saisie sans date de fin.',()=>setAbo(null),'Confirmer'); break;
     case 'year': S.year+=+b.dataset.d; render(); break;
     case 'imm-mode': S.immMode=b.dataset.m; render(); break;
     case 'close': closeModal(); break;
@@ -1291,12 +1311,13 @@ document.addEventListener('submit',async e=>{
     if(btn) btn.disabled=true;
     try{ await Store.createImmeuble(val('nom'),g,l); closeModal(); S.view='immeuble'; toast('Immeuble créé. Notez bien ses codes.'); schedule(); }
     catch(err){ toast(err.message||'La création a échoué.'); if(btn) btn.disabled=false; } }
+  if(f.id==='f-abo'){ e.preventDefault(); if(btn) btn.disabled=true; await setAbo(val('fin')); if(btn) btn.disabled=false; }
   if(f.id==='f-codes'){ e.preventDefault(); const g=val('gestion'), l=val('lecture');
     if(!g&&!l){ toast('Saisissez au moins un nouveau code.'); return; }
     if(g&&l&&g===l){ toast('Les deux codes doivent être différents.'); return; }
     if(btn) btn.disabled=true;
     try{ const r=await rpc('syndic_codes_modifier',{p_code:A.code,p_imm:IMM,p_gestion:g,p_lecture:l||null});
-      if(!r) throw new Error('code déjà utilisé par un autre immeuble ou trop court (6 caractères minimum)');
+      if(!r) throw new Error('code déjà utilisé par un autre immeuble ou trop court (8 caractères minimum)');
       if(g&&A.role==='gestion'){ const old=A.code; storeCodes([...savedCodes().filter(c=>c!==old),g]); A.keys.forEach(k=>{ if(k.code===old) k.code=g; }); mergeKeys(); A.code=g; }
       toast('Codes enregistrés. Communiquez les nouveaux codes aux personnes concernées.'); await Store.reload(); }
     catch(err){ toast('Codes non enregistrés : '+(err.message||'erreur')); if(btn) btn.disabled=false; } }
